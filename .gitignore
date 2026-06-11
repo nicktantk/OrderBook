@@ -1,0 +1,8 @@
+build/
+.cache/
+.vscode/
+.idea/
+*.tmp
+*.swp
+.DS_Store
+
