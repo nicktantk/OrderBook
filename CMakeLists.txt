@@ -52,5 +52,4 @@ FetchContent_MakeAvailable(benchmark) # actually clone
 # for each named directory, look for a CMakeLists.txt inside and process it.
 add_subdirectory(tests)
 add_subdirectory(benchmarks)
-add_subdirectory(examples)
 
