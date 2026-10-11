@@ -12,4 +12,3 @@ target_link_libraries(test_orderbook
 # at per-case granularity (not just one all-or-nothing binary result).
 include(${doctest_SOURCE_DIR}/scripts/cmake/doctest.cmake)
 doctest_discover_tests(test_orderbook)
-

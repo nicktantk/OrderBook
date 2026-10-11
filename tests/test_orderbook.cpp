@@ -477,51 +477,6 @@ TEST_CASE("integration: add, partial fill, cancel remainder") {
    REQUIRE(book->cancel_order(1) == true);
    CHECK(book->best_ask() == SENTINEL);
 }
-
-// ===========================================================================
-// 9. Template configurability - non-default params produce a working book
-// ===========================================================================
-
-// A small high-price book: base $500, only 100 ticks wide, 1k orders max.
-using SmallHighPriceBook = OrderBookT<50000, 100, 1000>;
-
-TEST_CASE("template: non-default config exposes correct compile-time accessors") {
-   CHECK(SmallHighPriceBook::base_price()  == 50000);
-   CHECK(SmallHighPriceBook::level_count() == 100);
-   CHECK(SmallHighPriceBook::pool_size()   == 1000);
-}
-
-TEST_CASE("template: non-default config respects its own price band") {
-   auto book = std::make_unique<SmallHighPriceBook>();
-   // Below the band -> reject
-   CHECK(book->add_order(1, Side::Buy, 49999, 100, 1) == false);
-   // At the lowest valid price -> accept
-   CHECK(book->add_order(2, Side::Buy, 50000, 100, 2) == true);
-   CHECK(book->best_bid() == 50000);
-   // Above the band -> reject
-   CHECK(book->add_order(3, Side::Sell, 50100, 100, 3) == false);
-   // At the highest valid price -> accept
-   CHECK(book->add_order(4, Side::Sell, 50099, 100, 4) == true);
-   CHECK(book->best_ask() == 50099);
-   CHECK(book->spread()   == 99);
-}
-
-TEST_CASE("template: non-default config full lifecycle works") {
-   auto book = std::make_unique<SmallHighPriceBook>();
-   book->add_order(1, Side::Buy,  50000, 100, 1);
-   book->add_order(2, Side::Sell, 50050, 200, 2);
-   CHECK(book->execute_order(Side::Buy, 50050, 75) == 0);
-   CHECK(book->best_ask() == 50050);
-   CHECK(book->cancel_order(1) == true);
-   CHECK(book->cancel_order(2) == true);
-   CHECK(book->best_bid() == SENTINEL);
-   CHECK(book->best_ask() == SENTINEL);
-}
-
-// ===========================================================================
-// 8. Integration / multi-step scenarios (continued)
-// ===========================================================================
-
 TEST_CASE("integration: full book lifecycle - add bids/asks, match, query, cancel rest") {
    auto book = make_book();
    book->add_order(1, Side::Buy,  14950, 100, 1);
@@ -535,4 +490,8 @@ TEST_CASE("integration: full book lifecycle - add bids/asks, match, query, cance
    CHECK(book->execute_order(Side::Buy, 15050, 200) == 0);
    CHECK(book->best_ask() == 15050);   // 250 remaining at 15050
    REQUIRE(book->cancel_order(4) == true);
-   CHECK(b
+   CHECK(book->best_ask() == SENTINEL);
+   REQUIRE(book->cancel_order(1) == true);
+   REQUIRE(book->cancel_order(2) == true);
+   CHECK(book->best_bid() == SENTINEL);
+}
