@@ -25,29 +25,21 @@ class OrderBookMap {
    OrderPool pool_;
    LevelMap  bids_;   // ascending key order; best bid = rbegin()
    LevelMap  asks_;   // ascending key order; best ask = begin()
-   std::unordered_map<OrderId, Order*> id_map_;
+   std::unordered_map<OrderId, OrderIdx> id_map_;
 
-   // Splice `order` from `level`'s intrusive list, update level aggregates,
+   // Splice order `i` from `level`'s intrusive list, update level aggregates,
    // and return the slot to the pool. Caller is responsible for erasing
    // `id` from id_map_ AND for erasing the now-empty level from its map.
-   void unlink_and_release_(Order* order, Level& level) noexcept {
-       if (level.head == order && level.tail == order) {
-           level.head = nullptr;
-           level.tail = nullptr;
-       } else if (level.head == order) {
-           level.head = order->next;
-           level.head->prev = nullptr;
-       } else if (level.tail == order) {
-           level.tail = order->prev;
-           level.tail->next = nullptr;
-       } else {
-           order->next->prev = order->prev;
-           order->prev->next = order->next;
-       }
+   void unlink_and_release_(OrderIdx i, Level& level) noexcept {
+       const Order& order = pool_[i];
+       if (order.prev != SENTINEL) pool_[order.prev].next = order.next;
+       else                        level.head = order.next;
+       if (order.next != SENTINEL) pool_[order.next].prev = order.prev;
+       else                        level.tail = order.prev;
 
        --level.order_count;
-       level.total_qty -= order->quantity;
-       pool_.release(order);
+       level.total_qty -= order.quantity;
+       pool_.release(i);
    }
 
 public:
@@ -60,7 +52,7 @@ public:
    static constexpr uint32_t level_count() noexcept { return LEVEL_COUNT; }
    static constexpr uint32_t pool_size()   noexcept { return POOL_SIZE; }
 
-   bool add_order(OrderId id, Side side, Price price, Quantity qty, Timestamp ts) {
+   bool add_order(OrderId id, Side side, Price price, Quantity qty, Timestamp /*ts*/) {
        // Range and duplicate-id rejection
        if (price < BASE_PRICE || price >= BASE_PRICE + LEVEL_COUNT
            || id_map_.find(id) != id_map_.end()) {
@@ -78,43 +70,39 @@ public:
            return false;
        }
 
-       Order* ptr = pool_.allocate();
-       if (ptr == nullptr) return false;
-       Order* order = new (ptr) Order{id, ts, price, qty, nullptr, nullptr, side};
+       OrderIdx i = pool_.allocate();
+       if (i == SENTINEL) return false;
 
        // operator[] creates a default Level{} if the key doesn't exist
        Level& level = (side == Side::Buy) ? bids_[price] : asks_[price];
-       if (level.tail == nullptr) {
-           level.head = order;
-           level.tail = order;
-       } else {
-           level.tail->next = order;
-           order->prev = level.tail;
-           level.tail = order;
-       }
+       pool_[i] = Order{id, price, qty, level.tail, SENTINEL, side};
+       if (level.tail == SENTINEL) level.head = i;
+       else                        pool_[level.tail].next = i;
+       level.tail = i;
        level.total_qty += qty;
        ++level.order_count;
 
-       id_map_[id] = order;
+       id_map_[id] = i;
        return true;
    }
 
    bool cancel_order(OrderId id) {
        auto it = id_map_.find(id);
        if (it == id_map_.end()) return false;
-       Order* order = it->second;
+       OrderIdx i = it->second;
+       const Order& order = pool_[i];
 
-       auto& level_map = (order->side == Side::Buy) ? bids_ : asks_;
-       auto  map_it    = level_map.find(order->price);
+       auto& level_map = (order.side == Side::Buy) ? bids_ : asks_;
+       auto  map_it    = level_map.find(order.price);
        Level& level    = map_it->second;
 
        id_map_.erase(it);
-       unlink_and_release_(order, level);
+       unlink_and_release_(i, level);
 
        // If this was the last order at the price, drop the empty entry
        // so the map stays compact. (The array version skipped this since
        // empty array slots cost nothing.)
-       if (level.head == nullptr) {
+       if (level.head == SENTINEL) {
            level_map.erase(map_it);
        }
        return true;
@@ -132,19 +120,19 @@ public:
            if (side == Side::Sell && best_price < price) break;
 
            Level& level = best_it->second;
-           while (qty > 0 && level.head != nullptr) {
-               Order* resting = level.head;
-               if (qty >= resting->quantity) {
-                   qty -= resting->quantity;
-                   id_map_.erase(resting->order_id);
-                   unlink_and_release_(resting, level);
+           while (qty > 0 && level.head != SENTINEL) {
+               Order& resting = pool_[level.head];
+               if (qty >= resting.quantity) {
+                   qty -= resting.quantity;
+                   id_map_.erase(resting.order_id);
+                   unlink_and_release_(level.head, level);
                } else {
-                   resting->quantity -= qty;
-                   level.total_qty   -= qty;
+                   resting.quantity -= qty;
+                   level.total_qty  -= qty;
                    qty = 0;
                }
            }
-           if (level.head == nullptr) {
+           if (level.head == SENTINEL) {
                opp_map.erase(best_it);
            }
        }

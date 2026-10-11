@@ -17,35 +17,34 @@ enum class Side : uint8_t { Buy, Sell };
 
 constexpr uint32_t SENTINEL = std::numeric_limits<uint32_t>::max();
 
-// Default configuration. Used as the default template arguments for
-// OrderBook and OrderPool below; also exposed as namespace constants for
-// backward compatibility with code that uses the default-templated type.
 constexpr Price    BASE_PRICE  = 100'00;     // $100.00 in cents
 constexpr uint32_t LEVEL_COUNT = 100'00;     // covers $100.00 -> $200.00
 constexpr uint32_t POOL_SIZE   = 1'000'000;
 
-// Convenience helpers for the default base price. Member orderbooks use
-// their own templated versions; these exist for callers that work in the
-// default tick band (tests, benches, OrderBookMap reference impl).
 inline uint32_t price_to_index(Price p) noexcept { return p - BASE_PRICE; }
 inline Price    index_to_price(uint32_t i) noexcept { return i + BASE_PRICE; }
 
-// One Order per cache line. prev/next are intrusive list pointers.
-struct alignas(64) Order { // total 41 bytes
-   OrderId   order_id;
-   Timestamp timestamp;
-   Price     price;
-   Quantity  quantity;
-   Order*    prev;
-   Order*    next;
-   Side      side;
+// Pool slot index used in place of a pointer; SENTINEL means null. Four
+// bytes instead of eight is what gets Order down to 32 bytes.
+using OrderIdx = uint32_t;
+
+// 25 bytes of data, padded to 32 by order_id's 8-byte alignment: two orders
+// per cache line, never split across two. No timestamp: time priority is
+// the order's position in its level's FIFO list.
+struct Order {
+   OrderId  order_id;
+   Price    price;
+   Quantity quantity;
+   OrderIdx prev;
+   OrderIdx next;
+   Side     side;
 };
-static_assert(sizeof(Order) == 64, "Order must be one cache line");
+static_assert(sizeof(Order) == 32, "Order must pack into 32 bytes");
 
 // FIFO queue of orders at one price.
 struct Level {
-   Order*   head{nullptr};
-   Order*   tail{nullptr};
+   OrderIdx head{SENTINEL};
+   OrderIdx tail{SENTINEL};
    Quantity total_qty{0};
    uint32_t order_count{0};
 };
@@ -55,7 +54,7 @@ struct Level {
 // Pool storage lives on the heap so the pool object itself is small.
 class OrderPool {
    std::unique_ptr<Order[]> pool_;
-   uint32_t free_head_;
+   OrderIdx free_head_;
 
 public:
    OrderPool() : pool_(std::make_unique<Order[]>(POOL_SIZE)) {
@@ -68,69 +67,66 @@ public:
        free_head_ = 0;
    }
 
-   Order* allocate() noexcept {
-       if (free_head_ == SENTINEL) return nullptr;
-       uint32_t idx = free_head_;
+   // Returns SENTINEL when the pool is exhausted.
+   OrderIdx allocate() noexcept {
+       if (free_head_ == SENTINEL) return SENTINEL;
+       OrderIdx idx = free_head_;
        std::memcpy(&free_head_, &pool_[idx], sizeof(uint32_t));
-       return &pool_[idx];
+       return idx;
    }
 
-   void release(Order* o) noexcept {
-       uint32_t idx = static_cast<uint32_t>(o - pool_.get());
+   void release(OrderIdx idx) noexcept {
        std::memcpy(&pool_[idx], &free_head_, sizeof(uint32_t));
        free_head_ = idx;
    }
+
+   Order&       operator[](OrderIdx i) noexcept       { return pool_[i]; }
+   const Order& operator[](OrderIdx i) const noexcept { return pool_[i]; }
 };
 
 class OrderBook {
    OrderPool pool_;
    std::unique_ptr<Level[]> bids_;
    std::unique_ptr<Level[]> asks_;
-   uint32_t best_bid_idx_{SENTINEL};
-   uint32_t best_ask_idx_{SENTINEL};
-   std::unordered_map<OrderId, Order*> id_map_;
+   uint32_t                 best_bid_idx_{SENTINEL};
+   uint32_t                 best_ask_idx_{SENTINEL};
+   std::unordered_map<OrderId, OrderIdx> id_map_;
 
    static constexpr uint32_t price_to_idx_(Price p) noexcept { return p - BASE_PRICE; }
    static constexpr Price    idx_to_price_(uint32_t i) noexcept { return i + BASE_PRICE; }
 
-   // Splice `order` from `level`, update aggregates, cascade the best
+   // Splice order `i` from `level`, update aggregates, cascade the best
    // cursor if the level emptied, and return the slot to the pool.
-   void unlink_and_release_(Order* order, uint32_t idx, Level& level) noexcept {
-       if (level.head == order && level.tail == order) {
-           level.head = nullptr;
-           level.tail = nullptr;
-       } else if (level.head == order) {
-           level.head = order->next;
-           level.head->prev = nullptr;
-       } else if (level.tail == order) {
-           level.tail = order->prev;
-           level.tail->next = nullptr;
-       } else {
-           order->next->prev = order->prev;
-           order->prev->next = order->next;
-       }
+   // Caller is responsible for removing the entry from id_map_.
+   void unlink_and_release_(OrderIdx i, uint32_t idx, Level& level) noexcept {
+       const Order& order = pool_[i];
+       if (order.prev != SENTINEL) pool_[order.prev].next = order.next;
+       else                        level.head = order.next;
+       if (order.next != SENTINEL) pool_[order.next].prev = order.prev;
+       else                        level.tail = order.prev;
 
        --level.order_count;
-       level.total_qty -= order->quantity;
+       level.total_qty -= order.quantity;
 
-       // If the level empties
-       if (level.head == nullptr) {
-           if (order->side == Side::Buy && idx == best_bid_idx_) {
+       // Walk to the next non-empty level. Cost is the gap to that level:
+       // O(1) when the book is dense near the touch, O(LEVEL_COUNT) worst case.
+       if (level.head == SENTINEL) {
+           if (order.side == Side::Buy && idx == best_bid_idx_) {
                if (idx == 0) {
                    best_bid_idx_ = SENTINEL;
                } else {
                    uint32_t cur = idx - 1;
-                   while (cur > 0 && bids_[cur].head == nullptr) --cur;
-                   best_bid_idx_ = (bids_[cur].head != nullptr) ? cur : SENTINEL;
+                   while (cur > 0 && bids_[cur].head == SENTINEL) --cur;
+                   best_bid_idx_ = (bids_[cur].head != SENTINEL) ? cur : SENTINEL;
                }
-           } else if (order->side == Side::Sell && idx == best_ask_idx_) {
+           } else if (order.side == Side::Sell && idx == best_ask_idx_) {
                uint32_t cur = idx + 1;
-               while (cur < LEVEL_COUNT && asks_[cur].head == nullptr) ++cur;
+               while (cur < LEVEL_COUNT && asks_[cur].head == SENTINEL) ++cur;
                best_ask_idx_ = (cur < LEVEL_COUNT) ? cur : SENTINEL;
            }
        }
 
-       pool_.release(order);
+       pool_.release(i);
    }
 
 public:
@@ -145,7 +141,9 @@ public:
    static constexpr uint32_t level_count() noexcept { return LEVEL_COUNT; }
    static constexpr uint32_t pool_size()   noexcept { return POOL_SIZE; }
 
-   bool add_order(OrderId id, Side side, Price price, Quantity qty, Timestamp ts) {
+   // The timestamp is accepted for API compatibility but not stored; FIFO
+   // position within the level already encodes time priority.
+   bool add_order(OrderId id, Side side, Price price, Quantity qty, Timestamp /*ts*/) {
        if (price < BASE_PRICE || price >= BASE_PRICE + LEVEL_COUNT
            || id_map_.find(id) != id_map_.end()) {
            return false;
@@ -161,20 +159,15 @@ public:
            return false;
        }
 
-       Order* ptr = pool_.allocate();
-       if (ptr == nullptr) return false;
-       Order* order = new (ptr) Order{id, ts, price, qty, nullptr, nullptr, side};
+       OrderIdx i = pool_.allocate();
+       if (i == SENTINEL) return false;
        uint32_t idx = price_to_idx_(price);
-
        Level& level = (side == Side::Buy) ? bids_[idx] : asks_[idx];
-       if (level.tail == nullptr) {
-           level.head = order;
-           level.tail = order;
-       } else {
-           level.tail->next = order;
-           order->prev = level.tail;
-           level.tail = order;
-       }
+
+       pool_[i] = Order{id, price, qty, level.tail, SENTINEL, side};
+       if (level.tail == SENTINEL) level.head = i;
+       else                        pool_[level.tail].next = i;
+       level.tail = i;
        level.total_qty += qty;
        ++level.order_count;
 
@@ -187,18 +180,19 @@ public:
                best_ask_idx_ = idx;
            }
        }
-       id_map_[id] = order;
+       id_map_[id] = i;
        return true;
    }
 
    bool cancel_order(OrderId id) {
        auto it = id_map_.find(id);
        if (it == id_map_.end()) return false;
-       Order* order = it->second;
-       uint32_t idx = price_to_idx_(order->price);
-       Level& level = (order->side == Side::Buy) ? bids_[idx] : asks_[idx];
+       OrderIdx i = it->second;
+       const Order& order = pool_[i];
+       uint32_t idx = price_to_idx_(order.price);
+       Level& level = (order.side == Side::Buy) ? bids_[idx] : asks_[idx];
        id_map_.erase(it);
-       unlink_and_release_(order, idx, level);
+       unlink_and_release_(i, idx, level);
        return true;
    }
 
@@ -215,15 +209,15 @@ public:
            uint32_t idx   = (side == Side::Buy) ? best_ask_idx_ : best_bid_idx_;
            Level&   level = (side == Side::Buy) ? asks_[idx]    : bids_[idx];
 
-           while (qty > 0 && level.head != nullptr) {
-               Order* resting = level.head;
-               if (qty >= resting->quantity) {
-                   qty -= resting->quantity;
-                   id_map_.erase(resting->order_id);
-                   unlink_and_release_(resting, idx, level);
+           while (qty > 0 && level.head != SENTINEL) {
+               Order& resting = pool_[level.head];
+               if (qty >= resting.quantity) {
+                   qty -= resting.quantity;
+                   id_map_.erase(resting.order_id);
+                   unlink_and_release_(level.head, idx, level);
                } else {
-                   resting->quantity -= qty;
-                   level.total_qty   -= qty;
+                   resting.quantity -= qty;
+                   level.total_qty  -= qty;
                    qty = 0;
                }
            }
@@ -244,4 +238,3 @@ public:
    }
 };
 } // namespace ob
-
